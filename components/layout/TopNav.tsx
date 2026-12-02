@@ -13,7 +13,7 @@ export function TopNav() {
           </div>
           <div className="min-w-0 leading-tight">
             <p className="font-display text-base font-bold tracking-tight text-ink sm:text-lg">
-              Weather and Water Level
+              Small Dams Intelligent System
             </p>
             <p className="mt-0.5 font-display text-xs font-medium text-ink-muted sm:text-sm">
               Dashboard

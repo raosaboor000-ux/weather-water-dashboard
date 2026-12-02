@@ -426,12 +426,30 @@ function isDamTopic(q: string): boolean {
 
 function isWeatherTopic(q: string): boolean {
   return (
-    /\b(?:weather|temperature|humidity|wind|gust|rain|precip|precipitation|station|uv|solar|dew)\b/.test(
+    /\b(?:weather|temperature|humidity|wind|gust|rain|precip|precipitation|station|uv|solar|dew|pressure|heat|conditions?|current|live)\b/.test(
       q
     ) ||
     /\bhistor(?:y|ical)\b/.test(q) ||
     /\b(?:last|past)\s+(?:7|seven|30|thirty)\s+days?\b/.test(q) ||
-    /\brecent\s+(?:weather|history|trends?)\b/.test(q)
+    /\brecent\s+(?:weather|history|trends?)\b/.test(q) ||
+    /\b(?:now|today)\b/.test(q)
+  );
+}
+
+/** Current / live station conditions (e.g. Now quick prompt). */
+function isLiveWeatherIntent(q: string): boolean {
+  if (/\bhistor(?:y|ical)\b|\btrend|\blast\s+(?:7|seven|30|thirty)\b|\bpast\s+week|\bthis\s+month\b/.test(q)) {
+    return false;
+  }
+  return (
+    /\b(?:current|live|now|today)\b.*\b(?:weather|conditions?|readings?|obs(?:ervation)?s?)\b/.test(
+      q
+    ) ||
+    /\b(?:weather|conditions?)\b.*\b(?:current|live|now|today|station)\b/.test(q) ||
+    /\bcurrent\s+weather\b/.test(q) ||
+    /\blive\s+weather\b/.test(q) ||
+    /\bweather\s+conditions?\b/.test(q) ||
+    /\bconditions?\s+at\s+the\s+station\b/.test(q)
   );
 }
 
@@ -604,42 +622,136 @@ function buildOfflineDamAnswer(prompt: string, ctx: HydroSenseContext): string {
   return sections.join("\n");
 }
 
+function pickFromBlock(block: string, label: string): string | null {
+  const re = new RegExp("^-?\\s*" + label + ":\\s*(.+)$", "im");
+  const m = block.match(re);
+  return m?.[1]?.trim() || null;
+}
+
+function sectionFromBlock(block: string, prefix: string): string | null {
+  const re = new RegExp("^" + prefix + ":\\s*(.+)$", "im");
+  const m = block.match(re);
+  return m?.[1]?.trim() || null;
+}
+
+function labeledListFromBlock(block: string, label: string): string | null {
+  const re = new RegExp("^" + label + "(?:\\s*\\(\\d+\\))?:\\s*(.+)$", "im");
+  const m = block.match(re);
+  return m?.[1]?.trim() || null;
+}
+
+function hasLiveWeatherData(block: string): boolean {
+  return (
+    /=== LIVE WEATHER STATION ===/i.test(block) &&
+    !/Weather station readings are not available/i.test(block) &&
+    Boolean(pickFromBlock(block, "Temperature"))
+  );
+}
+
+function buildOfflineLiveWeatherAnswer(ctx: HydroSenseContext): string {
+  const block = ctx.llmBlock || "";
+  if (!hasLiveWeatherData(block)) {
+    return "Live weather readings are not available at the moment.";
+  }
+
+  const station =
+    block.match(/^Station:\s*(.+)$/im)?.[1]?.trim() ||
+    ctx.stationName ||
+    "the station";
+  const updated = block.match(/^Last updated:\s*(.+)$/im)?.[1]?.trim();
+  const online = pickFromBlock(block, "Online");
+  const t = pickFromBlock(block, "Temperature");
+  const feels = pickFromBlock(block, "Feels / heat index");
+  const dew = pickFromBlock(block, "Dew point");
+  const h = pickFromBlock(block, "Humidity");
+  const wind = pickFromBlock(block, "Wind");
+  const pressure = pickFromBlock(block, "Pressure");
+  const uvSolar = pickFromBlock(block, "UV");
+  const precipRate = pickFromBlock(block, "Precip rate");
+  const dailyHiLo = pickFromBlock(block, "Daily high/low");
+
+  const sections: string[] = [
+    `Current weather — ${station}`,
+  ];
+  if (updated && updated !== "—") {
+    sections.push(`• Last updated: ${updated}`);
+  }
+  if (online) {
+    sections.push(`• Station status: ${online === "yes" ? "online" : "offline"}`);
+  }
+  sections.push(
+    "",
+    "Conditions",
+    `• Temperature: ${t || "—"}` +
+      (feels && feels !== "—" ? ` (feels like ${feels})` : ""),
+    `• Humidity: ${h || "—"}`,
+    `• Dew point: ${dew || "—"}`,
+    `• Wind: ${wind || "—"}`,
+    `• Pressure: ${pressure || "—"}`
+  );
+  if (uvSolar && uvSolar !== "—") {
+    sections.push(`• UV / solar: ${uvSolar}`);
+  }
+  if (precipRate) {
+    sections.push(`• Precipitation: ${precipRate}`);
+  }
+  if (dailyHiLo && dailyHiLo !== "— / —" && dailyHiLo !== "—") {
+    sections.push(`• Daily high/low: ${dailyHiLo}`);
+  }
+
+  return sections.join("\n");
+}
+
+function buildOfflineHistoryAnswer(ctx: HydroSenseContext): string {
+  const block = ctx.llmBlock || "";
+  const coverage = sectionFromBlock(block, "Coverage in summary window");
+  const dailyBit = recentDailySnippet(block, 5);
+  const last7 = block.match(
+    /Last 7 days summary:([\s\S]*?)(?:\nLast 30 days summary:|\nRecent daily weather:|\n===|\n*$)/i
+  )?.[1]
+    ?.trim()
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("- "))
+    .slice(0, 5);
+
+  if (!coverage && !dailyBit && !last7?.length) {
+    return "Weather history is not available at the moment.";
+  }
+
+  const lines = ["Recent weather trends"];
+  if (coverage) lines.push(`• Coverage: ${coverage}`);
+  if (last7?.length) {
+    lines.push("", "Last 7 days");
+    lines.push(...last7.map((l) => `• ${l.replace(/^- /, "")}`));
+  }
+  if (dailyBit) {
+    const days = dailyBit
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    lines.push("", "Recent days");
+    lines.push(...(days.length ? days.map((d) => `• ${d}`) : [`• ${dailyBit}`]));
+  }
+  return lines.join("\n");
+}
+
 function buildOfflineBriefing(ctx: HydroSenseContext): string {
   const block = ctx.llmBlock || "";
 
-  const pick = (label: string): string | null => {
-    const re = new RegExp("^-?\\s*" + label + ":\\s*(.+)$", "im");
-    const m = block.match(re);
-    return m?.[1]?.trim() || null;
-  };
-
-  const sectionLine = (prefix: string): string | null => {
-    const re = new RegExp("^" + prefix + ":\\s*(.+)$", "im");
-    const m = block.match(re);
-    return m?.[1]?.trim() || null;
-  };
-
-  const labeledList = (label: string): string | null => {
-    const re = new RegExp(
-      "^" + label + "(?:\\s*\\(\\d+\\))?:\\s*(.+)$",
-      "im"
-    );
-    const m = block.match(re);
-    return m?.[1]?.trim() || null;
-  };
-
-  const t = pick("Temperature");
-  const h = pick("Humidity");
-  const wind = pick("Wind");
-  const precip = pick("Accumulated");
-  const dailyHiLo = pick("Daily high/low");
-  const coverage = sectionLine("Coverage in summary window");
+  const t = pickFromBlock(block, "Temperature");
+  const h = pickFromBlock(block, "Humidity");
+  const wind = pickFromBlock(block, "Wind");
+  const precip = pickFromBlock(block, "Accumulated");
+  const dailyHiLo = pickFromBlock(block, "Daily high/low");
+  const coverage = sectionFromBlock(block, "Coverage in summary window");
   const dailyBit = recentDailySnippet(block, 3);
-  const kpis = sectionLine("Network KPIs");
-  const highest = sectionLine("Highest storage");
-  const lowest = sectionLine("Lowest storage");
-  const spill = labeledList("Spill alerts") || "none listed";
-  const below = labeledList("Below dead storage") || "none listed";
+  const kpis = sectionFromBlock(block, "Network KPIs");
+  const highest = sectionFromBlock(block, "Highest storage");
+  const lowest = sectionFromBlock(block, "Lowest storage");
+  const spill = labeledListFromBlock(block, "Spill alerts") || "none listed";
+  const below =
+    labeledListFromBlock(block, "Below dead storage") || "none listed";
   const risingLine =
     block.match(/^Rising \(7d\):\s*(.+)$/im)?.[1]?.trim() || null;
   const fallingLine =
@@ -718,18 +830,6 @@ export function localHydroSenseAnswer(
   const q = prompt.toLowerCase();
   const block = ctx.llmBlock || "";
 
-  const pick = (label: string): string | null => {
-    const re = new RegExp("^-?\\s*" + label + ":\\s*(.+)$", "im");
-    const m = block.match(re);
-    return m?.[1]?.trim() || null;
-  };
-
-  const sectionLine = (prefix: string): string | null => {
-    const re = new RegExp("^" + prefix + ":\\s*(.+)$", "im");
-    const m = block.match(re);
-    return m?.[1]?.trim() || null;
-  };
-
   // Dam-only questions must not pull in weather (e.g. "summary about all 8 dams").
   if (isDamTopic(q) && !isWeatherTopic(q)) {
     return buildOfflineDamAnswer(prompt, ctx);
@@ -739,9 +839,13 @@ export function localHydroSenseAnswer(
     return buildOfflineBriefing(ctx);
   }
 
+  if (isLiveWeatherIntent(q)) {
+    return buildOfflineLiveWeatherAnswer(ctx);
+  }
+
   if (/temp|hot|cold|heat|feel/.test(q)) {
-    const t = pick("Temperature");
-    const feels = pick("Feels / heat index");
+    const t = pickFromBlock(block, "Temperature");
+    const feels = pickFromBlock(block, "Feels / heat index");
     if (t) {
       return (
         "At " +
@@ -755,18 +859,28 @@ export function localHydroSenseAnswer(
   }
 
   if (/humid|moisture/.test(q)) {
-    const h = pick("Humidity");
+    const h = pickFromBlock(block, "Humidity");
     if (h) return "Humidity is currently " + h + ".";
   }
 
   if (/wind|gust/.test(q)) {
-    const w = pick("Wind");
+    const w = pickFromBlock(block, "Wind");
     if (w) return "Wind conditions: " + w + ".";
   }
 
+  if (/\b(?:pressure|barometer)\b/.test(q)) {
+    const p = pickFromBlock(block, "Pressure");
+    if (p) return "Pressure is currently " + p + ".";
+  }
+
+  if (/\b(?:uv|solar)\b/.test(q)) {
+    const uv = pickFromBlock(block, "UV");
+    if (uv) return "UV / solar: " + uv + ".";
+  }
+
   if (/rain|precip|precipitation/.test(q)) {
-    const precipRate = pick("Precip rate");
-    const accum = pick("Accumulated");
+    const precipRate = pickFromBlock(block, "Precip rate");
+    const accum = pickFromBlock(block, "Accumulated");
     if (precipRate || accum) {
       return (
         "Precipitation: rate " +
@@ -779,31 +893,30 @@ export function localHydroSenseAnswer(
   }
 
   if (
-    /histor|trend|last\s*(7|seven|30|thirty)|past\s+week|this\s+month/.test(q)
+    /histor|trend|last\s*(7|seven|30|thirty)|past\s+week|this\s+month|recent\s+weather/.test(
+      q
+    )
   ) {
-    const coverage = sectionLine("Coverage in summary window");
-    const dailyBit = recentDailySnippet(block, 3);
-    if (coverage || dailyBit) {
-      const lines = ["Weather history"];
-      if (coverage) lines.push(`• Coverage: ${coverage}`);
-      if (dailyBit) {
-        const days = dailyBit
-          .split(";")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        lines.push("", "Recent days");
-        lines.push(...(days.length ? days.map((d) => `• ${d}`) : [`• ${dailyBit}`]));
-      }
-      return lines.join("\n");
-    }
+    return buildOfflineHistoryAnswer(ctx);
   }
 
   if (isDamTopic(q)) {
     return buildOfflineDamAnswer(prompt, ctx);
   }
 
+  // Weather-flavored or general questions: prefer live conditions when available.
+  if (isWeatherTopic(q) || hasLiveWeatherData(block)) {
+    if (hasLiveWeatherData(block) && !/\bdam\b|\breservoir\b|\bspill\b/.test(q)) {
+      return buildOfflineLiveWeatherAnswer(ctx);
+    }
+  }
+
+  if (ctx.damCount) {
+    return buildOfflineBriefing(ctx);
+  }
+
   return (
     "I can answer using live station weather, weather history trends, and dam water levels from this dashboard. " +
-    "Try asking for an operational briefing, recent weather trends, rainfall, or a dam's storage and spill status."
+    "Try asking for current weather, recent trends, rainfall, dam storage, or a full operational briefing."
   );
 }

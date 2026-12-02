@@ -27,7 +27,7 @@ const PROMPTS = [
   {
     label: "Now",
     hint: "Live weather",
-    text: "What are the current weather conditions at the station?",
+    text: "What are the current live weather conditions at the station right now?",
   },
   {
     label: "Trends",
